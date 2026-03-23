@@ -2104,7 +2104,7 @@ class CLIArgs(object):
             "retry-count": self.task.retries,
             "max-user-code-retries": self.task.user_code_retries,
             "tag": self.task.tags,
-            "namespace": get_namespace() or "",
+            "namespace": get_namespace(),
             "ubf-context": self.task.ubf_context,
         }
         self.env = {}
@@ -2120,7 +2120,7 @@ class CLIArgs(object):
             "split-index": self.task.split_index,
             "retry-count": self.task.retries,
             "max-user-code-retries": self.task.user_code_retries,
-            "namespace": get_namespace() or "",
+            "namespace": get_namespace(),
             "orig-flow-datastore": self.orig_flow_datastore,
             "artifacts-module": self.artifacts_module,
             "skip-decorators": self.skip_decorators,
