@@ -14,56 +14,111 @@ from metaflow.util import get_metaflow_root
 from .utils import check_process_exited
 
 
-def kill_processes_and_descendants(pids: List[str], termination_timeout: float):
-    # TODO: there's a race condition that new descendants might
-    # spawn b/w the invocations of 'pkill' and 'kill'.
-    # Needs to be fixed in future.
+def _parse_pid(pid: str) -> Optional[int]:
     try:
-        subprocess.check_call(["pkill", "-TERM", "-P", *pids])
-        subprocess.check_call(["kill", "-TERM", *pids])
-    except subprocess.CalledProcessError:
+        return int(pid)
+    except (TypeError, ValueError):
+        return None
+
+
+def _signal_process_group(pid: int, sig: int) -> bool:
+    if not (hasattr(os, "getpgid") and hasattr(os, "killpg") and hasattr(os, "getpgrp")):
+        return False
+
+    try:
+        pgid = os.getpgid(pid)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+
+    # Safety guard: if the subprocess is in our own process group, fall back to
+    # targeted PID/PPID based termination to avoid signaling the caller group.
+    if pgid == os.getpgrp():
+        return False
+
+    try:
+        os.killpg(pgid, sig)
+        return True
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+
+
+def _kill_with_shell_tools(pids: List[str], sig: str) -> None:
+    if not pids:
+        return
+
+    try:
+        subprocess.check_call(["pkill", sig, "-P", *pids])
+    except (subprocess.CalledProcessError, FileNotFoundError):
         pass
+
+    try:
+        subprocess.check_call(["kill", sig, *pids])
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        pass
+
+
+async def _async_kill_with_shell_tools(pids: List[str], sig: str) -> None:
+    if not pids:
+        return
+
+    for cmd in (["pkill", sig, "-P", *pids], ["kill", sig, *pids]):
+        try:
+            proc = await asyncio.create_subprocess_exec(*cmd)
+            await proc.wait()
+        except Exception:
+            pass
+
+
+def kill_processes_and_descendants(pids: List[str], termination_timeout: float):
+    if not pids:
+        return
+
+    term_fallback_pids = []
+    for pid in pids:
+        parsed_pid = _parse_pid(pid)
+        if parsed_pid is None or not _signal_process_group(parsed_pid, signal.SIGTERM):
+            term_fallback_pids.append(pid)
+
+    _kill_with_shell_tools(term_fallback_pids, "-TERM")
 
     time.sleep(termination_timeout)
 
-    try:
-        subprocess.check_call(["pkill", "-KILL", "-P", *pids])
-        subprocess.check_call(["kill", "-KILL", *pids])
-    except subprocess.CalledProcessError:
-        pass
+    kill_fallback_pids = []
+    for pid in pids:
+        parsed_pid = _parse_pid(pid)
+        if parsed_pid is None or not _signal_process_group(parsed_pid, signal.SIGKILL):
+            kill_fallback_pids.append(pid)
+
+    _kill_with_shell_tools(kill_fallback_pids, "-KILL")
 
 
 async def async_kill_processes_and_descendants(
     pids: List[str], termination_timeout: float
 ):
-    # TODO: there's a race condition that new descendants might
-    # spawn b/w the invocations of 'pkill' and 'kill'.
-    # Needs to be fixed in future.
-    try:
-        sub_term = await asyncio.create_subprocess_exec("pkill", "-TERM", "-P", *pids)
-        await sub_term.wait()
-    except Exception:
-        pass
+    if not pids:
+        return
 
-    try:
-        main_term = await asyncio.create_subprocess_exec("kill", "-TERM", *pids)
-        await main_term.wait()
-    except Exception:
-        pass
+    term_fallback_pids = []
+    for pid in pids:
+        parsed_pid = _parse_pid(pid)
+        if parsed_pid is None or not _signal_process_group(parsed_pid, signal.SIGTERM):
+            term_fallback_pids.append(pid)
+
+    await _async_kill_with_shell_tools(term_fallback_pids, "-TERM")
 
     await asyncio.sleep(termination_timeout)
 
-    try:
-        sub_kill = await asyncio.create_subprocess_exec("pkill", "-KILL", "-P", *pids)
-        await sub_kill.wait()
-    except Exception:
-        pass
+    kill_fallback_pids = []
+    for pid in pids:
+        parsed_pid = _parse_pid(pid)
+        if parsed_pid is None or not _signal_process_group(parsed_pid, signal.SIGKILL):
+            kill_fallback_pids.append(pid)
 
-    try:
-        main_kill = await asyncio.create_subprocess_exec("kill", "-KILL", *pids)
-        await main_kill.wait()
-    except Exception:
-        pass
+    await _async_kill_with_shell_tools(kill_fallback_pids, "-KILL")
 
 
 class LogReadTimeoutError(Exception):
@@ -355,6 +410,7 @@ class CommandManager(object):
                     self.command,
                     cwd=self.cwd,
                     env=self.env,
+                    start_new_session=True,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     bufsize=1,
@@ -409,6 +465,7 @@ class CommandManager(object):
                     *self.command,
                     cwd=self.cwd,
                     env=self.env,
+                    start_new_session=True,
                     stdout=open(stdout_logfile, "w", encoding="utf-8"),
                     stderr=open(stderr_logfile, "w", encoding="utf-8"),
                 )
